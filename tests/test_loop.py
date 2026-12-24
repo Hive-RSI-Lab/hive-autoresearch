@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -177,6 +178,176 @@ class FakeTarget(unittest.TestCase):
         self.write("value.txt", "120\n")
         self.assertEqual(self.attempt("higher")["kept"], "yes")
 
+    def loaded(self, load, runs=2, **over):
+        """The metric is value.txt times the machine's load, a number beside the config; baseline at `load`."""
+        self.set_load(load)
+        self.cfg = self.config(metric='echo $(($(cat value.txt) * $(cat "$LOOP_DIR/load")))', **over)
+        self.run_cmd("baseline", runs=runs, idea=None)
+
+    def set_load(self, load):
+        with open(os.path.join(self.dir, "load"), "w") as f:
+            f.write(str(load))
+
+    def refused(self, cmd="try", **a):
+        """The command exits with a reason and logs nothing; returns the reason."""
+        before = len(loop.rows(self.cfg))
+        with self.assertRaises(SystemExit) as e:
+            self.run_cmd(cmd, **(a or dict(idea="refused")))
+        self.assertEqual(len(loop.rows(self.cfg)), before)
+        return str(e.exception)
+
+    def commit_file(self, name, text):
+        """Add a file to the untouched target and take the baseline again."""
+        self.write(name, text)
+        self.git("add", "--", name)
+        self.git("commit", "-qm", "add " + name)
+        self.run_cmd("baseline", runs=2, idea=None)
+
+    def assert_crash(self, row):
+        self.assertEqual((row["kept"], row["commit"]), ("crash", "-"))
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.read("value.txt"), "100\n")
+
+    def assert_gone(self, pid):
+        """The process ends (it may stay a zombie until its new parent collects it)."""
+        for _ in range(100):
+            try:
+                with open(f"/proc/{pid}/stat") as f:
+                    if f.read().rsplit(")", 1)[1].split()[0] == "Z":
+                        return
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        self.fail("the command's own child is still running")
+
+    def test_a_star_does_not_reach_into_folders(self):
+        self.cfg = self.config(editable=["*.txt"])
+        self.write("value.txt", "80\n")
+        self.write("tests/check.txt", "gutted\n")
+        self.assertIn("tests/check.txt", self.refused())
+
+    def test_moving_a_file_into_the_editable_files_is_refused(self):
+        os.makedirs(os.path.join(self.repo, "new"))
+        self.git("mv", "other.txt", "new/other.txt")
+        self.assertIn(" other.txt", self.refused())
+
+    def test_a_commit_of_ones_own_is_refused(self):
+        self.write("value.txt", "1\n")
+        self.git("commit", "-qam", "not through the loop")
+        self.write("new/x.txt", "x\n")
+        self.assertIn("git reset --soft", self.refused())
+
+    def test_staged_moved_and_deleted_files_are_in_the_patch_and_the_commit(self):
+        self.commit_file("new/a.txt", "a\n")
+        self.commit_file("new/b.txt", "b\n")
+        for value, kept in (("120", "no"), ("80", "yes")):
+            self.git("mv", "new/a.txt", "new/c.txt")
+            os.remove(os.path.join(self.repo, "new", "b.txt"))
+            self.write("value.txt", value + "\n")
+            self.git("add", "value.txt")
+            row = self.attempt("move one, delete one")
+            self.assertEqual(row["kept"], kept)
+            self.assertEqual(self.git("status", "--porcelain"), "")
+            with open(os.path.join(self.dir, "patches", f"{int(row['n']):03d}.patch")) as f:
+                patch = f.read()
+            for line in ("+" + value, "rename from new/a.txt", "rename to new/c.txt", "--- a/new/b.txt"):
+                self.assertIn(line, patch)
+            self.assertEqual(sorted(os.listdir(os.path.join(self.repo, "new"))),
+                             ["a.txt", "b.txt"] if kept == "no" else ["c.txt"])
+
+    def test_a_load_that_went_away_is_not_a_gain(self):
+        self.loaded(3)  # 300
+        self.set_load(1)
+        self.write("new/comment.txt", "changes nothing\n")
+        head = self.git("rev-parse", "HEAD")
+        row = self.attempt("only looks faster")
+        self.assertEqual((row["kept"], row["commit"], row["metric"], row["extra"]), ("no", "-", "100", "best_again=100"))
+        self.assertEqual((self.git("rev-parse", "HEAD"), self.git("status", "--porcelain")), (head, ""))
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "new", "comment.txt")))
+        self.assertEqual(loop.state(self.cfg)["best"], 300)
+
+    def test_a_real_gain_is_kept_when_the_load_went_away_too(self):
+        self.loaded(3)
+        self.set_load(1)
+        self.write("value.txt", "80\n")
+        row = self.attempt("faster, on a quieter machine")
+        self.assertEqual((row["kept"], row["metric"], row["extra"]), ("yes", "80", "best_again=100"))
+        self.assertEqual(self.git("rev-parse", "--short", "HEAD"), row["commit"])
+        self.assertEqual(self.read("value.txt"), "80\n")
+
+    def test_the_best_failing_when_measured_again_is_a_crash(self):
+        self.cfg = self.config(check="grep -q 80 value.txt")
+        self.write("value.txt", "80\n")
+        self.assert_crash(self.attempt("the check passes only with the change"))
+
+    def test_baseline_again_measures_the_noise_again(self):
+        self.cfg = self.config(metric='echo x >> "$LOOP_DIR/n"; echo $((100 + $(wc -l < "$LOOP_DIR/n") % 2 * 10))')
+        self.run_cmd("baseline", runs=2, idea=None)
+        self.assertGreater(loop.state(self.cfg)["noise"], 0.09)
+        self.cfg = self.config()
+        self.run_cmd("baseline", runs=2, idea=None)
+        self.assertEqual(loop.state(self.cfg)["noise"], 0)
+
+    def test_a_noise_no_gain_can_beat_is_refused(self):
+        before = loop.state(self.cfg)
+        self.cfg = self.config(metric='echo x >> "$LOOP_DIR/n"; echo $((100 + $(wc -l < "$LOOP_DIR/n") % 2 * 50))')
+        self.assertIn("steadier", self.refused("baseline", runs=2, idea=None))
+        self.assertEqual(loop.state(self.cfg), before)
+        loop.save_state(self.cfg, dict(before, noise=0.4))  # kept tries can raise the noise too
+        self.write("value.txt", "1\n")
+        self.assertIn("run baseline again", self.refused())
+        self.assertEqual(self.read("value.txt"), "1\n")
+
+    def test_seconds_keep_their_decimals(self):
+        self.write("value.txt", "0.21\n")
+        self.git("commit", "-qam", "seconds")
+        self.run_cmd("baseline", runs=2, idea=None)
+        self.write("value.txt", "0.1034\n")
+        self.attempt("faster")
+        self.assertEqual([(r["metric"], r["runs"]) for r in loop.rows(self.cfg)[1:]],
+                         [("0.21", "0.21,0.21"), ("0.1034", "0.1034,0.1034")])
+
+    def test_a_hanging_check_is_a_crash(self):
+        self.cfg = self.config(check="sleep 5", budget_s=0.2)
+        self.write("value.txt", "80\n")
+        self.assert_crash(self.attempt("hangs"))
+
+    def test_a_metric_that_is_not_a_number_is_a_crash(self):
+        for last in ("PASS", "nan", "inf"):
+            self.cfg = self.config(metric="echo " + last)
+            self.write("value.txt", "80\n")
+            self.assert_crash(self.attempt(last))
+            self.assertIn("not a number", self.refused("baseline", runs=2, idea=None))
+
+    def test_a_best_of_zero_can_be_beaten(self):
+        self.write("value.txt", "0\n")
+        self.git("commit", "-qam", "none yet")
+        self.cfg = self.config(direction="max")
+        self.run_cmd("baseline", runs=2, idea=None)
+        self.write("value.txt", "5\n")
+        self.assertEqual(self.attempt("the first five")["kept"], "yes")
+
+    def test_a_command_over_the_budget_takes_its_children_along(self):
+        self.cfg = self.config(metric='sleep 60 & echo $! > "$LOOP_DIR/pid"; wait', budget_s=0.5)
+        self.write("value.txt", "80\n")
+        self.assert_crash(self.attempt("hangs"))
+        with open(os.path.join(self.dir, "pid")) as f:
+            self.assert_gone(int(f.read()))
+
+    def test_stopping_the_loop_stops_its_command(self):
+        self.config(metric='sleep 60 & echo $! > "$LOOP_DIR/pid.new"; mv "$LOOP_DIR/pid.new" "$LOOP_DIR/pid"; wait')
+        self.write("value.txt", "80\n")
+        pid = os.path.join(self.dir, "pid")
+        with subprocess.Popen([sys.executable, loop.__file__, "-c", os.path.join(self.dir, "config.json"), "try",
+                               "--idea", "stopped"], stdout=subprocess.DEVNULL) as p:
+            while not os.path.exists(pid) and p.poll() is None:
+                time.sleep(0.02)
+            p.terminate()
+            self.assertEqual(p.wait(10), 143)
+        with open(pid) as f:
+            self.assert_gone(int(f.read()))
+
     def test_status_and_plot(self):
         self.write("value.txt", "80\n")
         self.attempt("good")
@@ -205,6 +376,18 @@ class Pure(unittest.TestCase):
         self.assertAlmostEqual(loop.gain({"direction": "max"}, 120, 100), 0.2)
         self.assertTrue(loop.better({"direction": "min"}, 80, 100))
         self.assertFalse(loop.better({"direction": "max"}, 80, 100))
+        self.assertAlmostEqual(loop.gain({"direction": "max"}, -50, -100), 0.5)
+        self.assertAlmostEqual(loop.gain({"direction": "min"}, -150, -100), 0.5)
+        self.assertEqual(loop.gain({"direction": "max"}, 0, 0), 0)
+
+    def test_globs_go_folder_by_folder(self):
+        for path, glob, want in (("a.py", "*.py", True), ("t/a.py", "*.py", False), ("t/a.py", "t/*.py", True),
+                                 ("t/u/a.py", "t/*.py", False), ("t/u/a.py", "t/**/*.py", True), ("t/a.py", "t/**/*.py", True),
+                                 ("t/u/a.py", "**", True), ("t/u/a.py", "t/**", True), ("s/a.py", "t/**", False)):
+            self.assertEqual(loop.editable({"editable": [glob]}, path), want, (path, glob))
+
+    def test_num_keeps_whole_numbers_whole(self):
+        self.assertEqual([loop.num(v) for v in (375700000.0, 100.0, 0.21, -3.5)], ["375700000", "100", "0.21", "-3.5"])
 
 
 class Cli(unittest.TestCase):
