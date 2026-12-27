@@ -2,6 +2,8 @@
 
 A module for tight, autonomous optimisation loops (after Karpathy's autoresearch): one agent edits code against a single measured metric, runs short fixed-budget experiments, keeps what improves it, reverts what doesn't, and logs every try.
 
+It is a module for [the Hive](https://github.com/ihsan-sa/hive), open-source software that runs a team of AI agents on your own computer.
+
 - `program.md`: what the agent does, loop by loop.
 - `loop.py` (repo root, the loop both `runs/` ran from): measure, keep or revert, log (`baseline`, `try --idea`, `status`, `plot`).
 - `metrics/proc_io.py`: bytes a command and its children wrote, from `/proc/self/io`.
